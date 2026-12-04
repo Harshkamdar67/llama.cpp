@@ -4372,6 +4372,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_t1_f32[k_type], (name + "_t1").c_str(), lightning_indexer_t1_f32_len, lightning_indexer_t1_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
 
     {
@@ -9622,7 +9623,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
 
     // Intel Alchemist prefers more workgroups
-    const uint32_t shader_core_count_multiplier = (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->architecture != INTEL_XE2) ? 2 : 1;
+    static const uint32_t fa_core_mult_env = getenv("GGML_VK_FA_CORE_MULT") ? (uint32_t) atoi(getenv("GGML_VK_FA_CORE_MULT")) : 0;
+    const uint32_t shader_core_count_multiplier = fa_core_mult_env ? fa_core_mult_env : (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->architecture != INTEL_XE2) ? 2 : 1;
 
     // Use a placeholder core count if one isn't available. split_k is a big help for perf.
     const uint32_t shader_core_count = ctx->device->shader_core_count ? ctx->device->shader_core_count * shader_core_count_multiplier : 16;
@@ -9846,6 +9848,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // of "align", so recompute split_k based on that.
         split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
         split_k = CEIL_DIV(KV, split_kv);
+    }
+
+    if (kv_rows && getenv("GGML_VK_FA_DEBUG")) {
+        static int n_dbg = 0;
+        if (KV > 2000 && N <= 8 && n_dbg++ < 3) fprintf(stderr, "FA_DEBUG rows: N=%u KV=%u path=%d Br=%u Bc=%u wg=(%u,%u,%u) gqa=%u gqa_tok=%u split_k=%u split_kv=%u cores=%u xe=%d use_kv_rows=%d compact=%d\n", N, KV, (int) tuning_params.path, Br, Bc, workgroups_x, workgroups_y, workgroups_z, gqa_ratio, gqa_tok, split_k, split_kv, shader_core_count, (int) xe_fa_opt, (int) use_kv_rows, (int) compact_kv);
     }
 
     if (xe_fa_opt) {
@@ -12149,8 +12156,6 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-
     const uint32_t n_kv      = k->ne[2];
     const uint32_t n_heads   = q->ne[1];
     const uint32_t n_tokens  = q->ne[2];
@@ -12158,8 +12163,18 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_masks   = m->ne[3];
 
     // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
-    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+    uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
+    uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+
+    // a few tokens would leave most of the 8 token slots of a tile idle: score one key per invocation instead
+    static const bool li_t1 = getenv("GGML_VK_LI_T1") != nullptr;
+    if (li_t1 && n_tokens <= 4 && n_heads <= 8 && ctx->device->pipeline_lightning_indexer_t1_f32[k->type] != nullptr) {
+        pipeline   = ctx->device->pipeline_lightning_indexer_t1_f32[k->type];
+        n_tiles_kv = CEIL_DIV(n_kv, 256);
+        n_tiles_t  = n_tokens;
+    }
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
@@ -12182,10 +12197,11 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         w_nb1, w_nb3,
         m_nb1, m_nb3,
         d_nb1, d_nb3,
+        get_misalign_bytes(ctx, k),
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
+        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k, true), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
         pc, {n_tiles_kv, n_tiles_t, n_streams});
 }
 
@@ -13415,7 +13431,11 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
 
     // tournament path is faster where it fits; use radix-select only past its k limit
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    // the tournament keeps k of every workgroup, so a k near the workgroup size only halves the row per pass:
+    // GGML_VK_TOPK_RADIX_MIN_K sends such picks to the one-pass radix select instead
+    static const uint32_t radix_min_k = getenv("GGML_VK_TOPK_RADIX_MIN_K") ? (uint32_t) atoi(getenv("GGML_VK_TOPK_RADIX_MIN_K")) : UINT32_MAX;
+    const bool force_radix = k >= radix_min_k && ncols > 4*k && ctx->device->pipeline_topk_radix_f32 != nullptr;
+    if (force_radix || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
@@ -18165,11 +18185,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
 
-                // the shader indexes the buffers by element stride, and is dispatched
-                // without allow_misalign
+                // the shader indexes the buffers by element stride; only k is dispatched
+                // with allow_misalign, so it can be a strided view into the cache
                 for (const ggml_tensor * t : {q, k, w, m, op}) {
                     if (t->nb[0] != ggml_type_size(t->type) ||
-                        (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+                        (t != k && (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0)) {
                         return false;
                     }
                     // the strides get scaled down from bytes, so the division must be exact

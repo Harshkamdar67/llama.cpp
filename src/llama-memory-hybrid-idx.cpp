@@ -609,6 +609,12 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, idxs);
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::view_pooled_reps(int64_t n_pool, int64_t kpool) const {
+    GGML_ASSERT(kpool*n_pool <= pooled->ne[1]);
+    const size_t nb = kpool*pooled->nb[1];
+    return ggml_view_3d(ctx, pooled, pooled->ne[0], 1, n_pool, nb, nb, (kpool - 1)*pooled->nb[1]);
+}
+
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
@@ -741,6 +747,31 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
     return kpool_pad(kpool_cur().n_pool_ub);
+}
+
+bool llama_memory_hybrid_idx_context::kpool_reps_regular() const {
+    const auto *   idx   = mem->get_mem_idx();
+    const uint32_t kpool = mem->get_kpool();
+    const auto &   lay   = mem->kpool_layout_get();
+    const auto &   st    = kpool_cur();
+
+    // the padded blocks read real cache rows too, and every block must be one the ubatch scores
+    if (idx->get_n_stream() != 1 || st.n_pool_ub == 0 || st.n_pool_ub != lay.n_pool_real ||
+        (uint64_t) kpool*kpool_pad(st.n_pool_ub) > idx->get_size()) {
+        return false;
+    }
+
+    uint32_t ip = 0;
+    for (const auto & sq : lay.seqs) {
+        for (const uint32_t j : sq.pools) {
+            if (sq.cells[j + kpool - 1].second != kpool*ip + kpool - 1) {
+                return false;
+            }
+            ++ip;
+        }
+    }
+
+    return true;
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {

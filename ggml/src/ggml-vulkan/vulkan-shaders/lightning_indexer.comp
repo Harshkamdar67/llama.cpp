@@ -19,8 +19,12 @@ layout(constant_id = 1) const uint FaBlockBytesK = 4;
 // the queries one head at a time, and each invocation owns one key for TPI tokens
 #define HEAD_SIZE 128
 #define WG_SIZE   256
+#ifndef BK
 #define BK        64
+#endif
+#ifndef BT
 #define BT        8
+#endif
 #define TS        (WG_SIZE / BK)
 #define TPI       (BT / TS)
 
@@ -50,7 +54,77 @@ layout(push_constant) uniform PushConstants {
     uint m_nb3;
     uint d_nb1;
     uint d_nb3;
+    uint k_off;
 };
+
+#ifdef LI_DIRECT
+
+// few tokens: one workgroup row per token, every invocation scores one key straight from the buffer
+// against all heads, so nothing but the query is staged and there is one barrier
+#define MAX_HEADS 8
+shared vec4 q_sh[MAX_HEADS][HEAD_SIZE / 4];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ik  = gl_WorkGroupID.x * WG_SIZE + tid;
+    const uint t   = gl_WorkGroupID.y;
+    const uint s   = gl_WorkGroupID.z;
+
+    if (fa_type_needs_shmem(FaTypeK)) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+
+    const uint k_block_elems = fa_block_elems(FaTypeK);
+    const uint k_elem_bytes = FaBlockBytesK / k_block_elems;
+
+    for (uint i = tid; i < n_heads * (HEAD_SIZE / 4); i += WG_SIZE) {
+        const uint h = i / (HEAD_SIZE / 4);
+        const uint c4 = i % (HEAD_SIZE / 4);
+        const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
+        q_sh[h][c4] = vec4(q[q_base], q[q_base + 1], q[q_base + 2], q[q_base + 3]);
+    }
+
+    barrier();
+
+    if (ik >= n_kv) {
+        return;
+    }
+
+    const uint k_offset = k_off + ik * k_nb2 + s * k_nb3;
+
+    float qk[MAX_HEADS];
+    [[unroll]] for (uint h = 0; h < MAX_HEADS; ++h) {
+        qk[h] = 0.0;
+    }
+
+    [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
+        const uint e = k_offset / k_elem_bytes + c4 * 4;
+
+        vec4 v;
+        if (FaTypeK == GGML_TYPE_F16) {
+            v = vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]);
+        } else if (FaTypeK == GGML_TYPE_F32) {
+            v = vec4(k_f32[e], k_f32[e + 1], k_f32[e + 2], k_f32[e + 3]);
+        } else if (FaTypeK == GGML_TYPE_BF16) {
+            v = bf16_to_fp32(uvec4(k_bf16[e], k_bf16[e + 1], k_bf16[e + 2], k_bf16[e + 3]));
+        } else {
+            v = vec4(dequantize4((c4 * 4) / k_block_elems, (c4 * 4) % k_block_elems, k_offset / FaBlockBytesK, BINDING_IDX_K));
+        }
+
+        for (uint h = 0; h < n_heads; ++h) {
+            qk[h] += dot(v, q_sh[h][c4]);
+        }
+    }
+
+    float score = 0.0;
+    for (uint h = 0; h < n_heads; ++h) {
+        score += max(qk[h], 0.0) * weights[h + t * w_nb1 + s * w_nb3];
+    }
+
+    dst[ik + t * d_nb1 + s * d_nb3] = score + float(mask[ik + t * m_nb1 + (s % n_masks) * m_nb3]);
+}
+
+#else
 
 // the row padding keeps the keys of consecutive invocations in distinct banks
 shared f16vec4 k_tile[BK][HEAD_SIZE / 4 + 1];
@@ -78,7 +152,7 @@ void main() {
 
         vec4 v = vec4(0.0);
         if (ik0 + r < n_kv) {
-            const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
+            const uint k_offset = k_off + (ik0 + r) * k_nb2 + s * k_nb3;
             const uint e = k_offset / k_elem_bytes + c4 * 4;
 
             if (FaTypeK == GGML_TYPE_F16) {
@@ -158,3 +232,5 @@ void main() {
         }
     }
 }
+
+#endif

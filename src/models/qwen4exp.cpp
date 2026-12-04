@@ -723,6 +723,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, gated);
 }
 
+static bool qsa_pool_view_enabled() {
+    static const bool enabled = getenv("LLAMA_QSA_POOL_VIEW") != nullptr;
+    return enabled;
+}
+
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
@@ -752,6 +757,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
+        res &= pool_view         == (qsa_pool_view_enabled() && mctx->kpool_reps_regular());
 
         return res;
     }
@@ -771,6 +777,7 @@ public:
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
+    bool pool_view = false; // the indexer reads the pooled keys in place instead of gathering them
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -800,6 +807,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
+    inp->pool_view = qsa_pool_view_enabled() && mctx_hyb->kpool_reps_regular();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
 
@@ -815,6 +823,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
+
+// row list of the layer being built, set by build_qsa_sel and taken by build_attn_qsa (LLAMA_QSA_ROWS)
+static thread_local ggml_tensor * qsa_rows_cur = nullptr;
 
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
@@ -866,8 +877,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    ggml_tensor * pooled;
+    if (inp_kpool->pool_view) {
+        pooled = kpool_cache.view_pooled_reps(n_pool, kpool);
+    } else {
+        pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    }
     cb(pooled, "indexer_k", il);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
@@ -883,11 +899,65 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+    ggml_tensor * top_k = nullptr;
+
+    // a single row runs the radix select on one workgroup whatever its length, so pick the top blocks of
+    // equal chunks side by side and then the top of those candidates. the set is the same up to ties.
+    static const bool topk_split = getenv("LLAMA_QSA_TOPK_SPLIT") != nullptr;
+    int64_t n_chunk = topk_split && n_tokens == 1 ? 32 : 1;
+    while (n_chunk > 1 && n_pool / n_chunk <= 4*n_top_pool) {
+        n_chunk /= 2;
+    }
+    if (n_chunk > 1) {
+        GGML_ASSERT(n_pool % n_chunk == 0);
+        const int64_t n_per  = n_pool / n_chunk;
+        const int64_t n_cand = n_top_pool*n_chunk;
+
+        ggml_tensor * loc  = ggml_top_k(ctx0, ggml_reshape_2d(ctx0, score, n_per, n_chunk), n_top_pool); // [n_top_pool, n_chunk]
+        ggml_tensor * base = ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) n_pool, (float) n_per), 1, n_chunk);
+        ggml_tensor * glob = ggml_cast(ctx0, ggml_add(ctx0, ggml_cast(ctx0, loc, GGML_TYPE_F32), base), GGML_TYPE_I32);
+        glob = ggml_reshape_1d(ctx0, glob, n_cand);
+
+        ggml_tensor * cand = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, score, 1, n_pool), glob); // [1, n_cand]
+        ggml_tensor * best = ggml_top_k(ctx0, ggml_reshape_2d(ctx0, cand, n_cand, 1), n_top_pool);
+        top_k = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, glob, 1, n_cand), ggml_reshape_1d(ctx0, best, n_top_pool));
+        top_k = ggml_reshape_2d(ctx0, top_k, n_top_pool, n_tokens);
+    } else {
+        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+    }
     cb(top_k, "indexer_top_k", il);
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    // rows mode: hand the picked cells to flash attention as a row list per token, so the cost of a token
+    // is n_sel cells whatever the depth of the cache. each token is its own stream over the shared K/V.
+    static const bool qsa_rows = getenv("LLAMA_QSA_ROWS") != nullptr;
+    if (qsa_rows && cparams.flash_attn && mctx_idx->get_k(ctx0, il)->ne[3] == 1) {
+        ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
+                ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
+        sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n_tokens);
+        sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
+        GGML_ASSERT(sel_idx->ne[0] == inp_kpool->n_sel);
+
+        // a picked pool is live when visible: a visible score is a rectified sum >= 0, an invisible one is -inf
+        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
+        ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+        live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
+        // a tail cell is live unless it is the n_kv sentinel
+        ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
+        live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) inp_kpool->n_kv), 0.0f, 1.0f);
+        ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]
+
+        // dead slots read row 0 and are masked out
+        ggml_tensor * rows = ggml_cast(ctx0, ggml_mul(ctx0, ggml_cast(ctx0, sel_idx, GGML_TYPE_F32), live), GGML_TYPE_I32);
+        cb(rows, "indexer_rows", il);
+        qsa_rows_cur = rows;
+
+        ggml_tensor * sel = ggml_cast(ctx0, ggml_scale_bias(ctx0, live, 1e30f, -1e30f), GGML_TYPE_F16);
+        cb(sel, "indexer_sel", il);
+        return sel;
+    }
 
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
@@ -997,6 +1067,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+
+    if (qsa_rows_cur) {
+        ggml_tensor * rows = qsa_rows_cur;
+        qsa_rows_cur = nullptr;
+        GGML_ASSERT(k->ne[3] == 1 && rows->ne[0] == sel->ne[0] && rows->ne[1] == sel->ne[1]);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], 1, 1, sel->ne[1]);
+        cb(sel, "kq_mask_qsa", il);
+
+        ggml_tensor * cur = build_attn_mha(q, k, v, sel, rows, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        cb(cur, "kqv_out", il);
+        if (inp->self_v_rot[il]) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+        }
+        return cur;
+    }
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
