@@ -1665,6 +1665,13 @@ json oaicompat_chat_params_parse(
         } else if (!reasoning_effort.empty()) {
             const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
             if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {
+                // clients send the OpenAI levels; a template without "medium" or "minimal" gets its nearest level instead of an error
+                const std::string nearest = reasoning_effort == "medium" ? "high" : reasoning_effort == "minimal" ? "low" : "";
+                if (!nearest.empty() && std::find(levels.begin(), levels.end(), nearest) != levels.end()) {
+                    reasoning_effort = nearest;
+                }
+            }
+            if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {
                 throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
             }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();

@@ -295,6 +295,12 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
         std::cerr << "(" << buffer.buffer << ", " << buffer.offset << ", " << buffer.range << "), ";
     }
     std::cerr << "}, (" << wg0 << "," << wg1 << "," << wg2 << "))");
+    if (wg0 > ctx->device->properties.limits.maxComputeWorkGroupCount[0] ||
+        wg1 > ctx->device->properties.limits.maxComputeWorkGroupCount[1] ||
+        wg2 > ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
+        std::cerr << "ggml_vulkan: " << pipeline->name << " needs workgroups (" << wg0 << "," << wg1 << "," << wg2 << ") from elements ("
+                  << elements[0] << "," << elements[1] << "," << elements[2] << "), above the device limit" << std::endl;
+    }
     GGML_ASSERT(wg0 <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
                 wg1 <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
                 wg2 <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]);

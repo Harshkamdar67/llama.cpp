@@ -3837,7 +3837,10 @@ private:
         }
         static const int lane_share = getenv("LLAMA_ARG_LANE_SHARE") ? atoi(getenv("LLAMA_ARG_LANE_SHARE")) : 0;
         static int64_t lane_tick = 0;
-        const bool lane_open = lane_share > 0 && (++lane_tick % lane_share) == 0;
+        // changing the batch between one and two sequences costs a graph rebuild, so open the lane in bursts:
+        // lane_burst steps for everyone, then (lane_share - 1) * lane_burst steps for the top lane alone
+        static const int lane_burst = getenv("LLAMA_ARG_LANE_BURST") ? std::max(1, atoi(getenv("LLAMA_ARG_LANE_BURST"))) : 1;
+        const bool lane_open = lane_share > 0 && (++lane_tick % ((int64_t) lane_share * lane_burst)) < lane_burst;
         auto lane_paused = [&](const server_slot & slot) {
             return !lane_open && slot.task && slot.task->params.priority < lane_top;
         };
